@@ -5,6 +5,14 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
+# Load .env file from repo root if it exists
+if [[ -f "$REPO_ROOT/.env" ]]; then
+  echo "[launch_validation_api] Loading environment from $REPO_ROOT/.env"
+  set -a  # automatically export all variables
+  source "$REPO_ROOT/.env"
+  set +a
+fi
+
 if [[ "$(id -u)" -eq 0 ]]; then
   echo "[launch_validation_api] Refusing to run as root. Run as a non-root user." >&2
   exit 1
@@ -15,7 +23,13 @@ ENV_OUT=""
 VENV_DIR=""
 HTTP_HOST="127.0.0.1"
 HTTP_PORT="8888"
-GCP_CREDS_FILE=""
+GCP_CREDS_FILE="${ALPHACORE_GCP_CREDS_FILE:-}"
+
+# AWS credentials (from environment or .env file)
+AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+AWS_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+
 AUTO_INSTALL_PM2="0"
 PM2_NAMESPACE="${PM2_NAMESPACE:-}"
 
@@ -27,11 +41,14 @@ Launch the sandbox Validation API under PM2.
 Usage:
   bash scripts/validator/process/launch_validation_api.sh --gcp-creds-file /path/key.json [options]
 
-Required (one of):
-  --gcp-creds-file PATH    Service account JSON key for token minting
-  OR set GOOGLE_OAUTH_ACCESS_TOKEN in the environment
+Required (at least one provider):
+  --gcp-creds-file PATH         Service account JSON key for GCP tasks
+  --aws-access-key-id KEY       AWS access key ID for AWS tasks
+  --aws-secret-access-key KEY   AWS secret access key for AWS tasks
+  OR set GOOGLE_OAUTH_ACCESS_TOKEN for GCP
 
 Options:
+  --aws-region REGION           AWS region (default: us-east-1)
   --process-name NAME      Default: alphacore-validation-api
   --pm2-namespace NAME     Default: alphacore (or env PM2_NAMESPACE)
   --env-out PATH           Default: env/validation-api.env
@@ -55,6 +72,9 @@ while [[ $# -gt 0 ]]; do
     --bind-host) HTTP_HOST="$2"; shift 2 ;;
     --port) HTTP_PORT="$2"; shift 2 ;;
     --gcp-creds-file) GCP_CREDS_FILE="$2"; shift 2 ;;
+    --aws-access-key-id) AWS_ACCESS_KEY_ID="$2"; shift 2 ;;
+    --aws-secret-access-key) AWS_SECRET_ACCESS_KEY="$2"; shift 2 ;;
+    --aws-region) AWS_REGION="$2"; shift 2 ;;
     --auto-install-pm2) AUTO_INSTALL_PM2="1"; shift ;;
     --pm2-namespace) PM2_NAMESPACE="$2"; shift 2 ;;
     --help|-h) usage; exit 0 ;;
@@ -65,10 +85,23 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$GCP_CREDS_FILE" && -z "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]]; then
-  echo "[launch_validation_api] Missing auth: pass --gcp-creds-file or set GOOGLE_OAUTH_ACCESS_TOKEN" >&2
+# Check that at least one provider is configured
+HAS_GCP="false"
+HAS_AWS="false"
+if [[ -n "$GCP_CREDS_FILE" || -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]]; then
+  HAS_GCP="true"
+fi
+if [[ -n "$AWS_ACCESS_KEY_ID" && -n "$AWS_SECRET_ACCESS_KEY" ]]; then
+  HAS_AWS="true"
+fi
+
+if [[ "$HAS_GCP" == "false" && "$HAS_AWS" == "false" ]]; then
+  echo "[launch_validation_api] At least one provider must be configured:" >&2
+  echo "  For GCP: --gcp-creds-file or GOOGLE_OAUTH_ACCESS_TOKEN" >&2
+  echo "  For AWS: --aws-access-key-id and --aws-secret-access-key" >&2
   exit 1
 fi
+
 if [[ -n "$GCP_CREDS_FILE" && ! -f "$GCP_CREDS_FILE" ]]; then
   echo "[launch_validation_api] --gcp-creds-file not found: $GCP_CREDS_FILE" >&2
   exit 1
@@ -112,6 +145,17 @@ chmod 600 "$ENV_OUT" || true
 
 if [[ -n "$GCP_CREDS_FILE" ]]; then
   printf 'ALPHACORE_GCP_CREDS_FILE="%s"\n' "$GCP_CREDS_FILE" >>"$ENV_OUT"
+fi
+
+# Add AWS credentials if provided
+if [[ -n "$AWS_ACCESS_KEY_ID" ]]; then
+  printf 'AWS_ACCESS_KEY_ID="%s"\n' "$AWS_ACCESS_KEY_ID" >>"$ENV_OUT"
+fi
+if [[ -n "$AWS_SECRET_ACCESS_KEY" ]]; then
+  printf 'AWS_SECRET_ACCESS_KEY="%s"\n' "$AWS_SECRET_ACCESS_KEY" >>"$ENV_OUT"
+fi
+if [[ -n "$AWS_REGION" ]]; then
+  printf 'AWS_DEFAULT_REGION="%s"\n' "$AWS_REGION" >>"$ENV_OUT"
 fi
 
 VALIDATION_SETUP="$REPO_ROOT/modules/evaluation/validation/sandbox/setup_validation_api_pm2.sh"

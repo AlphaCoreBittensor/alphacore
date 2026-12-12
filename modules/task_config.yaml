@@ -175,7 +175,96 @@ providers:
               - project_iam_member
 
   aws:
-    enabled: false  # AWS support coming soon
+    enabled: true  # AWS support (enable to generate AWS tasks)
+
+    task_banks:
+      single_resource:
+        enabled: true
+        resources:
+          - s3_bucket
+          - sqs_queue
+          - sns_topic
+          - cloudwatch_log_group
+          - ssm_parameter
+          - vpc
+          - default_vpc
+
+      composite_resource:
+        enabled: true
+        min_resources: 2
+        max_resources: 4
+        families:
+          network_stack:
+            enabled: true
+            resources:
+              - vpc
+              - subnet
+              - security_group
+
+          network_with_storage:
+            enabled: true
+            resources:
+              - vpc
+              - subnet
+              - security_group
+              - s3_bucket
+              - ssm_parameter
+              - s3_object
+
+          messaging_delivery:
+            enabled: true
+            resources:
+              - sns_topic
+              - sqs_queue
+              - cloudwatch_log_group
+              - ssm_parameter
+
+          storage_with_messaging:
+            enabled: true
+            resources:
+              - s3_bucket
+              - sns_topic
+              - sqs_queue
+              - cloudwatch_log_group
+              - s3_object
+
+          parameterized_logging:
+            enabled: true
+            resources:
+              - cloudwatch_log_group
+              - ssm_parameter
+              - s3_bucket
+              - s3_object
+
+          storage_with_object:
+            enabled: true
+            resources:
+              - s3_bucket
+              - s3_object
+
+          compute_with_network:
+            enabled: true
+            resources:
+              - vpc
+              - subnet
+              - security_group
+              - ec2_instance
+              - s3_bucket
+              - s3_object
+              - ssm_parameter
+              - cloudwatch_log_group
+
+          compute_with_default_network:
+            enabled: true
+            resources:
+              - default_vpc
+              - default_subnet
+              - security_group
+              - ec2_instance
+              - s3_bucket
+              - s3_object
+              - ssm_parameter
+              - cloudwatch_log_group
 
   azure:
     enabled: false  # Azure support coming soon

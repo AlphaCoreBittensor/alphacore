@@ -146,7 +146,38 @@ def create_app() -> FastAPI:
             )
 
             try:
-                access_token = await token_manager.get_token()
+                # Determine provider from task JSON
+                provider = "gcp"  # default
+                if isinstance(job_spec.get("task_json"), dict):
+                    provider = job_spec["task_json"].get("provider", "gcp")
+                if isinstance(provider, str):
+                    provider = provider.strip().lower() or "gcp"
+                
+                # Get provider-specific credentials
+                access_token = None
+                aws_env = {}
+                
+                if provider == "gcp":
+                    access_token = await token_manager.get_token()
+                elif provider == "aws":
+                    # Pass AWS credentials via environment
+                    aws_key = os.getenv("AWS_ACCESS_KEY_ID")
+                    aws_secret = os.getenv("AWS_SECRET_ACCESS_KEY")
+                    aws_region = os.getenv("AWS_DEFAULT_REGION") or os.getenv("AWS_REGION") or "us-east-1"
+                    aws_session = os.getenv("AWS_SESSION_TOKEN")
+                    if aws_key and aws_secret:
+                        aws_env = {
+                            "AWS_ACCESS_KEY_ID": aws_key,
+                            "AWS_SECRET_ACCESS_KEY": aws_secret,
+                            "AWS_DEFAULT_REGION": aws_region,
+                            "AWS_EC2_METADATA_DISABLED": "true",
+                        }
+                        if aws_session:
+                            aws_env["AWS_SESSION_TOKEN"] = aws_session
+                    else:
+                        logger.error("AWS task but no AWS credentials configured")
+                        raise RuntimeError("AWS credentials required for AWS tasks")
+                
                 pool = pool_holder["pool"]
                 assert isinstance(pool, SandboxWorkerPool)
                 job_log_path = Path(job_spec["log_path"]).resolve()
@@ -162,6 +193,7 @@ def create_app() -> FastAPI:
                     quiet_kernel=bool(job_spec["quiet_kernel"]),
                     log_path=job_log_path,
                     access_token=access_token,
+                    env=aws_env,  # Pass AWS credentials via environment
                 )
                 result = await pool.run_one(job)
                 result_summary = result.summary if isinstance(result.summary, dict) else {}
@@ -247,13 +279,26 @@ def create_app() -> FastAPI:
         submissions_dir.mkdir(parents=True, exist_ok=True)
         submissions_by_task_dir.mkdir(parents=True, exist_ok=True)
         submissions_by_miner_dir.mkdir(parents=True, exist_ok=True)
-        # Fail fast: validation cannot run without a token source.
-        if token_creds_file is None and not os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN"):
-            raise RuntimeError("Missing ALPHACORE_GCP_CREDS_FILE (or GOOGLE_OAUTH_ACCESS_TOKEN for local testing).")
+        
+        # Check that at least one provider is configured
+        has_gcp = token_creds_file is not None or bool(os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN"))
+        has_aws = bool(os.environ.get("AWS_ACCESS_KEY_ID")) and bool(os.environ.get("AWS_SECRET_ACCESS_KEY"))
+        
+        if not has_gcp and not has_aws:
+            raise RuntimeError(
+                "At least one cloud provider must be configured:\n"
+                "  For GCP: ALPHACORE_GCP_CREDS_FILE or GOOGLE_OAUTH_ACCESS_TOKEN\n"
+                "  For AWS: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"
+            )
+        
+        logger.info("Validation API providers enabled: GCP=%s, AWS=%s", has_gcp, has_aws)
 
-        await token_manager.start()
-        # Ensure we can mint/read a token at startup so /validate doesn't fail later.
-        await token_manager.get_token()
+        if has_gcp:
+            await token_manager.start()
+            # Ensure we can mint/read a token at startup so /validate doesn't fail later.
+            await token_manager.get_token()
+        else:
+            logger.info("GCP token manager not started (no GCP credentials)")
         use_sudo = os.getenv("ALPHACORE_SANDBOX_USE_SUDO", "true").lower() in {"1", "true", "yes", "on"}
         sudo_bin = Path(os.getenv("ALPHACORE_SANDBOX_SUDO_BIN", "sudo"))
         python_bin = Path(os.getenv("ALPHACORE_SANDBOX_PYTHON", "/usr/bin/python3"))
@@ -309,6 +354,7 @@ def create_app() -> FastAPI:
     @app.get("/health", response_model=HealthCheckResponse)
     async def health_check() -> HealthCheckResponse:
         token_status = token_manager.status()
+        has_gcp = token_creds_file is not None or bool(os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN"))
         async with jobs_lock:
             queued = queue.qsize()
             running = int(running_counter["running"])
@@ -320,8 +366,8 @@ def create_app() -> FastAPI:
             sandbox_queue_size=max(1, sandbox_queue_size),
             sandbox_queued=queued,
             sandbox_running=running,
-            token_ready=bool(token_status.token),
-            token_error=token_status.last_error,
+            token_ready=bool(token_status.token) if has_gcp else True,
+            token_error=token_status.last_error if has_gcp else None,
             timestamp=datetime.utcnow().isoformat(),
         )
 
@@ -329,10 +375,25 @@ def create_app() -> FastAPI:
     async def submit_validation(request: ValidationSubmitRequest, response: Response) -> ValidationSubmitResponse:
         if pool_holder["pool"] is None:
             raise HTTPException(status_code=503, detail="Sandbox worker pool not initialized")
-        try:
-            await token_manager.get_token()
-        except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Token manager not ready: {exc}")
+        
+        # Check provider-specific credentials
+        provider = "gcp"  # default
+        if isinstance(request.task_json, dict):
+            provider = request.task_json.get("provider", "gcp")
+        if isinstance(provider, str):
+            provider = provider.strip().lower() or "gcp"
+        
+        # Validate credentials for the requested provider
+        if provider == "gcp":
+            try:
+                await token_manager.get_token()
+            except Exception as exc:
+                raise HTTPException(status_code=503, detail=f"GCP token manager not ready: {exc}")
+        elif provider == "aws":
+            if not (os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")):
+                raise HTTPException(status_code=503, detail="AWS credentials not configured")
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported provider: {provider}")
 
         zip_path = request.workspace_zip_path
         if not zip_path.lower().endswith(".zip"):

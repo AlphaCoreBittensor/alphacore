@@ -15,6 +15,22 @@ BUNDLE_ROOT = Path("/opt/acore-sandbox-bundle")
 DEFAULT_PATH = f"{BUNDLE_ROOT}/bin:/usr/local/bin:/usr/bin:/bin"
 
 
+def _detect_provider(workdir: Path) -> str:
+    provider = os.environ.get("ALPHACORE_TASK_PROVIDER")
+    if isinstance(provider, str) and provider.strip():
+        return provider.strip().lower()
+    task_path = os.environ.get("TASK_JSON_PATH") or str(workdir / "task.json")
+    try:
+        with open(task_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        provider = data.get("provider") if isinstance(data, dict) else None
+        if isinstance(provider, str) and provider.strip():
+            return provider.strip().lower()
+    except Exception:
+        pass
+    return "gcp"
+
+
 def write_error(result_error: Path, msg: str) -> None:
     """Write a minimal error.json for terraform failures."""
     token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
@@ -83,10 +99,17 @@ def main() -> int:
     results_dir = Path(os.environ.get("RESULTS_DIR", "/run/results")).resolve()
     result_error = Path(os.environ.get("TF_ERROR_JSON") or results_dir / "error.json")
 
-    if not os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN"):
-        sys.stderr.write("[Runner] ERROR: GOOGLE_OAUTH_ACCESS_TOKEN is not set; aborting.\n")
-        write_error(result_error, "GOOGLE_OAUTH_ACCESS_TOKEN is not set")
-        return 1
+    provider = _detect_provider(workdir)
+    if provider != "aws":
+        if not os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN"):
+            sys.stderr.write("[Runner] ERROR: GOOGLE_OAUTH_ACCESS_TOKEN is not set; aborting.\n")
+            write_error(result_error, "GOOGLE_OAUTH_ACCESS_TOKEN is not set")
+            return 1
+    else:
+        if not (os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY")):
+            sys.stderr.write("[Runner] ERROR: AWS credentials are not set; aborting.\n")
+            write_error(result_error, "AWS credentials are not set")
+            return 1
 
     tf_bin = BUNDLE_ROOT / "bin" / "terraform"
     if not tf_bin.exists() or not os.access(tf_bin, os.X_OK):
@@ -104,6 +127,8 @@ def main() -> int:
     env["PATH"] = DEFAULT_PATH
     env["HOME"] = str(home)
     env["TF_IN_AUTOMATION"] = "1"
+    if provider == "aws" and not env.get("AWS_EC2_METADATA_DISABLED"):
+        env["AWS_EC2_METADATA_DISABLED"] = "true"
     tf_rc = BUNDLE_ROOT / "config" / "terraform.rc"
     if tf_rc.exists():
         env["TF_CLI_CONFIG_FILE"] = str(tf_rc)

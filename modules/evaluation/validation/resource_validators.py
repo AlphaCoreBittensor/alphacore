@@ -1104,6 +1104,437 @@ def _validate_project_iam_custom_role(
     return result
 
 
+def _validate_aws_security_group(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    """
+    Security group ingress rules are order-insensitive in state; match any ingress block.
+    """
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    expected_protocol = invariant.match.get("values.ingress.0.protocol")
+    expected_from = invariant.match.get("values.ingress.0.from_port")
+    expected_to = invariant.match.get("values.ingress.0.to_port")
+    expected_cidr = invariant.match.get("values.ingress.0.cidr_blocks.0")
+
+    for path_key, expected_value in invariant.match.items():
+        if path_key.startswith("values.ingress."):
+            continue
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".name") or path_key.endswith("values.name"):
+            rule = _comparison_rule_for(invariant, path_key)
+            if not _match_name_with_rule(actual_value, expected_value, rule):
+                result.passed = False
+                result.errors.append(_name_mismatch_error(path_key, expected_value, actual_value, rule))
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    if any(val is not None for val in (expected_protocol, expected_from, expected_to, expected_cidr)):
+        ingress_blocks = resource.get("attributes", {}).get("ingress") or []
+        result.actual_values["values.ingress"] = ingress_blocks
+        matched = False
+        for block in ingress_blocks:
+            block = block or {}
+            proto = block.get("protocol")
+            from_port = block.get("from_port")
+            to_port = block.get("to_port")
+            cidrs = block.get("cidr_blocks") or []
+
+            if expected_protocol is not None and proto != expected_protocol:
+                continue
+            if expected_from is not None and str(from_port) != str(expected_from):
+                continue
+            if expected_to is not None and str(to_port) != str(expected_to):
+                continue
+            if expected_cidr is not None and str(expected_cidr) not in {str(c) for c in cidrs}:
+                continue
+            matched = True
+            break
+
+        if not matched:
+            result.passed = False
+            expected_desc = (
+                f"protocol={expected_protocol}, from={expected_from}, to={expected_to}, cidr={expected_cidr}"
+            )
+            result.errors.append(f"values.ingress: expected {expected_desc}, got {ingress_blocks}")
+
+    return result
+
+
+def _matches_arn_like(actual: Any, expected: Any) -> bool:
+    actual_str = _as_str(actual)
+    expected_str = _as_str(expected)
+    if not actual_str or not expected_str:
+        return actual == expected
+    if actual_str == expected_str:
+        return True
+    if expected_str.lower() in actual_str.lower():
+        return True
+    actual_last = actual_str.split("/")[-1].split(":")[-1]
+    expected_last = expected_str.split("/")[-1].split(":")[-1]
+    if actual_last and expected_last and actual_last.lower() == expected_last.lower():
+        return True
+    if actual_last and expected_str and expected_str.lower() in actual_last.lower():
+        return True
+    if expected_last and actual_str and expected_last.lower() in actual_str.lower():
+        return True
+    return False
+
+
+def _find_resource_id_by_tag(
+    parser: TerraformStateParser,
+    resource_types: tuple[str, ...],
+    expected_tag: Any,
+) -> str | None:
+    if expected_tag is None:
+        return None
+    expected = _as_str(expected_tag) or ""
+    if not expected:
+        return None
+    for resource in parser.get_resources():
+        if resource.get("type") not in resource_types:
+            continue
+        tag_name = parser.get_resource_attribute(resource, "values.tags.Name")
+        tag_name_str = _as_str(tag_name) or ""
+        if not tag_name_str:
+            continue
+        if expected.lower() in tag_name_str.lower():
+            return _as_str(parser.get_resource_attribute(resource, "values.id"))
+    return None
+
+
+def _matches_list_with_expected(
+    actual_value: Any,
+    expected_value: Any,
+    resolved_id: str | None,
+) -> bool:
+    if actual_value is None:
+        return False
+    if isinstance(actual_value, list):
+        candidates = [_as_str(item) for item in actual_value if _as_str(item)]
+    else:
+        candidates = [_as_str(actual_value)] if _as_str(actual_value) else []
+    expected_str = _as_str(expected_value) or ""
+    for item in candidates:
+        if not item:
+            continue
+        if expected_str and _matches_arn_like(item, expected_str):
+            return True
+        if resolved_id and item == resolved_id:
+            return True
+    return False
+
+
+def _validate_aws_instance(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    for path_key, expected_value in invariant.match.items():
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".subnet_id") or path_key.endswith("values.subnet_id"):
+            resolved_id = _find_resource_id_by_tag(parser, ("aws_subnet", "aws_default_subnet"), expected_value)
+            if not _matches_arn_like(actual_value, expected_value) and actual_value != resolved_id:
+                result.passed = False
+                result.errors.append(
+                    f"{path_key}: expected subnet containing '{expected_value}', got '{actual_value}'"
+                )
+            continue
+
+        if path_key.endswith(".vpc_security_group_ids") or path_key.endswith("values.vpc_security_group_ids"):
+            resolved_id = _find_resource_id_by_tag(parser, ("aws_security_group",), expected_value)
+            if not _matches_list_with_expected(actual_value, expected_value, resolved_id):
+                result.passed = False
+                result.errors.append(
+                    f"{path_key}: expected security group containing '{expected_value}', got '{actual_value}'"
+                )
+            continue
+
+        if path_key.endswith(".availability_zone") or path_key.endswith("values.availability_zone"):
+            if not _matches_case_insensitive(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    return result
+
+
+def _validate_aws_lambda_function(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    for path_key, expected_value in invariant.match.items():
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".function_name") or path_key.endswith("values.function_name"):
+            rule = _comparison_rule_for(invariant, path_key)
+            if not _match_name_with_rule(actual_value, expected_value, rule):
+                result.passed = False
+                result.errors.append(_name_mismatch_error(path_key, expected_value, actual_value, rule))
+            continue
+
+        if path_key.endswith(".role") or path_key.endswith("values.role"):
+            if not _matches_arn_like(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(f"{path_key}: expected role containing '{expected_value}', got '{actual_value}'")
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    return result
+
+
+def _validate_aws_lambda_permission(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    for path_key, expected_value in invariant.match.items():
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".function_name") or path_key.endswith("values.function_name"):
+            if not _matches_arn_like(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(
+                    f"{path_key}: expected function_name containing '{expected_value}', got '{actual_value}'"
+                )
+            continue
+
+        if path_key.endswith(".principal") or path_key.endswith("values.principal"):
+            if not _matches_case_insensitive(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    return result
+
+
+def _validate_aws_lb(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    for path_key, expected_value in invariant.match.items():
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".name") or path_key.endswith("values.name"):
+            rule = _comparison_rule_for(invariant, path_key)
+            if not _match_name_with_rule(actual_value, expected_value, rule):
+                result.passed = False
+                result.errors.append(_name_mismatch_error(path_key, expected_value, actual_value, rule))
+            continue
+
+        if path_key.endswith(".load_balancer_type") or path_key.endswith("values.load_balancer_type"):
+            if not _matches_case_insensitive(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+            continue
+
+        if path_key.endswith(".enable_deletion_protection") or path_key.endswith("values.enable_deletion_protection"):
+            actual_bool = False if actual_value is None else bool(actual_value)
+            expected_bool = bool(expected_value)
+            if actual_bool != expected_bool:
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_bool}', got '{actual_bool}'")
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    return result
+
+
+def _validate_aws_lb_target_group(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    for path_key, expected_value in invariant.match.items():
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".name") or path_key.endswith("values.name"):
+            rule = _comparison_rule_for(invariant, path_key)
+            if not _match_name_with_rule(actual_value, expected_value, rule):
+                result.passed = False
+                result.errors.append(_name_mismatch_error(path_key, expected_value, actual_value, rule))
+            continue
+
+        if path_key.endswith(".target_type") or path_key.endswith("values.target_type"):
+            if not _matches_case_insensitive(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+            continue
+
+        if path_key.endswith(".protocol") or path_key.endswith("values.protocol"):
+            if not _matches_case_insensitive(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+            continue
+
+        if path_key.endswith(".lambda_multi_value_headers_enabled") or path_key.endswith("values.lambda_multi_value_headers_enabled"):
+            actual_bool = False if actual_value is None else bool(actual_value)
+            expected_bool = bool(expected_value)
+            if actual_bool != expected_bool:
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_bool}', got '{actual_bool}'")
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    return result
+
+
+def _validate_aws_lb_listener(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    for path_key, expected_value in invariant.match.items():
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".load_balancer_arn") or path_key.endswith("values.load_balancer_arn"):
+            if not _matches_arn_like(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(
+                    f"{path_key}: expected load balancer containing '{expected_value}', got '{actual_value}'"
+                )
+            continue
+
+        if path_key.endswith(".default_action.0.target_group_arn") or path_key.endswith("values.default_action.0.target_group_arn"):
+            if not _matches_arn_like(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(
+                    f"{path_key}: expected target group containing '{expected_value}', got '{actual_value}'"
+                )
+            continue
+
+        if path_key.endswith(".protocol") or path_key.endswith("values.protocol"):
+            if not _matches_case_insensitive(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    return result
+
+
+def _validate_aws_lb_target_group_attachment(
+    invariant: Invariant,
+    resource: Dict[str, Any],
+    parser: TerraformStateParser,
+) -> InvariantValidation:
+    result = InvariantValidation(
+        resource_type=invariant.resource_type,
+        invariant_match=invariant.match,
+        passed=True,
+        actual_values={},
+    )
+
+    for path_key, expected_value in invariant.match.items():
+        actual_value = parser.get_resource_attribute(resource, path_key)
+        result.actual_values[path_key] = actual_value
+
+        if path_key.endswith(".target_group_arn") or path_key.endswith("values.target_group_arn"):
+            if not _matches_arn_like(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(
+                    f"{path_key}: expected target group containing '{expected_value}', got '{actual_value}'"
+                )
+            continue
+
+        if path_key.endswith(".target_id") or path_key.endswith("values.target_id"):
+            if not _matches_arn_like(actual_value, expected_value):
+                result.passed = False
+                result.errors.append(
+                    f"{path_key}: expected target_id containing '{expected_value}', got '{actual_value}'"
+                )
+            continue
+
+        if actual_value != expected_value:
+            result.passed = False
+            result.errors.append(f"{path_key}: expected '{expected_value}', got '{actual_value}'")
+
+    return result
+
+
 # Validator function type
 ValidatorFunc = Callable[[Invariant, Dict[str, Any], TerraformStateParser], InvariantValidation]
 
@@ -1129,6 +1560,14 @@ _VALIDATORS: Dict[str, ValidatorFunc] = {
     "google_project_iam_member": _validate_iam_member_prefix,
     "google_storage_bucket_iam_member": _validate_iam_member_prefix,
     "google_project_iam_custom_role": _validate_project_iam_custom_role,
+    "aws_security_group": _validate_aws_security_group,
+    "aws_lambda_function": _validate_aws_lambda_function,
+    "aws_lambda_permission": _validate_aws_lambda_permission,
+    "aws_lb": _validate_aws_lb,
+    "aws_lb_target_group": _validate_aws_lb_target_group,
+    "aws_lb_listener": _validate_aws_lb_listener,
+    "aws_lb_target_group_attachment": _validate_aws_lb_target_group_attachment,
+    "aws_instance": _validate_aws_instance,
 }
 
 

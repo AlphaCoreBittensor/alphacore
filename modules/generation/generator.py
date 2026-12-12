@@ -7,6 +7,7 @@ the hierarchical configuration in task_config.yaml.
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 from typing import Optional
@@ -15,11 +16,15 @@ from modules.generation.instructions import TaskInstructionGenerator
 from modules.generation.terraform.providers.gcp.task_bank import (
     GCPDynamicTaskBank,
 )
+from modules.generation.terraform.providers.aws.task_bank import (
+    AWSDynamicTaskBank,
+)
 from modules.generation.yaml_config import get_yaml_config
 from modules.models import ACPolicy, ACTaskSpec, VerifyPlan
 from modules.models import TerraformTask
 
 DEFAULT_VALIDATOR_SA = os.getenv("ALPHACORE_VALIDATOR_SA", "")
+LOGGER = logging.getLogger(__name__)
 
 
 class TaskGenerator:
@@ -70,6 +75,7 @@ class TaskGenerator:
 
         self._system_random = random.SystemRandom()
         self._task_banks = {}  # Cache for task bank instances
+        self._validate_provider_configuration()
 
     def generate(self, provider: Optional[str] = None) -> ACTaskSpec:
         """
@@ -89,6 +95,8 @@ class TaskGenerator:
             provider = self._pick_random_provider()
         elif not self.config.is_provider_enabled(provider):
             raise ValueError(f"Provider '{provider}' is not enabled in configuration")
+        elif not self._provider_has_credentials(provider):
+            raise RuntimeError(f"Provider '{provider}' is not configured with credentials")
 
         llm_config = self.config.settings.llm
         regen_on_failure = bool(getattr(llm_config, "regen_on_failure", False))
@@ -171,9 +179,13 @@ class TaskGenerator:
 
     def _pick_random_provider(self) -> str:
         """Pick a random enabled provider."""
-        enabled = self.config.get_enabled_providers()
+        enabled = [
+            provider
+            for provider in self.config.get_enabled_providers()
+            if self._provider_has_credentials(provider)
+        ]
         if not enabled:
-            raise RuntimeError("No providers enabled in configuration")
+            raise RuntimeError("No providers enabled in configuration with available credentials")
         return self._system_random.choice(enabled)
 
     def _pick_random_task_bank(self, provider: str) -> str:
@@ -192,18 +204,112 @@ class TaskGenerator:
 
         return self._system_random.choice(enabled_banks)
 
+    def _get_provider_validator_sa(self, provider: str) -> str:
+        provider = (provider or "").strip().lower()
+        if provider == "aws":
+            aws_sa = os.getenv("ALPHACORE_AWS_VALIDATOR_SA", "").strip()
+            if aws_sa:
+                return aws_sa
+            try:
+                import boto3
+                sts = boto3.client("sts")
+                identity = sts.get_caller_identity()
+                arn = identity.get("Arn")
+                if arn:
+                    return arn
+            except Exception:
+                env_profile = (os.getenv("ALPHACORE_ENV") or "local").strip().lower()
+                if env_profile != "local":
+                    raise RuntimeError(
+                        "ALPHACORE_AWS_VALIDATOR_SA is required for AWS tasks (or install boto3 to infer via STS)."
+                    )
+            return "arn:aws:iam::000000000000:user/validator"
+        return self.validator_sa
+
+    def _validate_provider_configuration(self) -> None:
+        gcp_creds = bool(
+            os.getenv("ALPHACORE_GCP_CREDS_FILE")
+            or os.getenv("GOOGLE_OAUTH_ACCESS_TOKEN")
+        )
+        aws_creds = bool(
+            os.getenv("AWS_ACCESS_KEY_ID")
+            and os.getenv("AWS_SECRET_ACCESS_KEY")
+        )
+        gcp_sa_ready = not self._is_placeholder_validator_sa(self.validator_sa)
+        aws_sa_ready = bool(os.getenv("ALPHACORE_AWS_VALIDATOR_SA"))
+
+        gcp_status = "ready" if gcp_creds and gcp_sa_ready else (
+            "missing_validator_sa" if gcp_creds else "missing_credentials"
+        )
+        aws_status = "ready" if aws_creds and aws_sa_ready else (
+            "missing_validator_sa" if aws_creds else "missing_credentials"
+        )
+        try:
+            LOGGER.info(
+                "Provider readiness: GCP=%s (creds=%s, validator_sa=%s) "
+                "AWS=%s (creds=%s, validator_sa=%s)",
+                gcp_status,
+                "yes" if gcp_creds else "no",
+                "set" if gcp_sa_ready else "missing",
+                aws_status,
+                "yes" if aws_creds else "no",
+                "set" if aws_sa_ready else "missing",
+            )
+        except Exception:
+            pass
+        if gcp_creds and self._is_placeholder_validator_sa(self.validator_sa):
+            raise RuntimeError(
+                "GCP credentials are configured but ALPHACORE_VALIDATOR_SA is missing."
+            )
+        if aws_creds and not os.getenv("ALPHACORE_AWS_VALIDATOR_SA"):
+            raise RuntimeError(
+                "AWS credentials are configured but ALPHACORE_AWS_VALIDATOR_SA is missing."
+            )
+
+    @staticmethod
+    def _is_placeholder_validator_sa(value: Optional[str]) -> bool:
+        sa = (value or "").strip().lower()
+        return sa in {
+            "",
+            "validator@example.com",
+            "your-validator-sa@project.iam.gserviceaccount.com",
+            "task-api@alphacore.local",
+            "validator@alphacore.local",
+        }
+
+    def _provider_has_credentials(self, provider: str) -> bool:
+        provider = (provider or "").strip().lower()
+        if provider == "gcp":
+            if self._is_placeholder_validator_sa(self.validator_sa):
+                return False
+            return bool(
+                os.getenv("ALPHACORE_GCP_CREDS_FILE")
+                or os.getenv("GOOGLE_OAUTH_ACCESS_TOKEN")
+            )
+        if provider == "aws":
+            return bool(
+                os.getenv("AWS_ACCESS_KEY_ID")
+                and os.getenv("AWS_SECRET_ACCESS_KEY")
+            )
+        return True
+
     def _generate_terraform_task(self, provider: str, task_bank_name: str) -> TerraformTask:
         """Generate Terraform task using appropriate task bank."""
-        if provider != "gcp":
-            raise NotImplementedError(f"Provider '{provider}' not yet implemented")
-
         # Get or create task bank
         cache_key = f"{provider}:{task_bank_name}"
-        if cache_key not in self._task_banks:
-            self._task_banks[cache_key] = self._create_gcp_task_bank(task_bank_name)
+
+        if provider == "gcp":
+            if cache_key not in self._task_banks:
+                self._task_banks[cache_key] = self._create_gcp_task_bank(task_bank_name)
+        elif provider == "aws":
+            if cache_key not in self._task_banks:
+                self._task_banks[cache_key] = self._create_aws_task_bank(task_bank_name)
+        else:
+            raise NotImplementedError(f"Provider '{provider}' not yet implemented")
 
         task_bank = self._task_banks[cache_key]
-        task = task_bank.build_task(self.validator_sa)
+        validator_sa = self._get_provider_validator_sa(provider)
+        task = task_bank.build_task(validator_sa)
 
         # Generate instructions
         if self.instruction_generator is not None:
@@ -287,6 +393,62 @@ class TaskGenerator:
 
         else:
             raise ValueError(f"Unknown task bank: {task_bank_name}")
+
+    def _create_aws_task_bank(self, task_bank_name: str) -> AWSDynamicTaskBank:
+        """Create an AWS task bank with proper configuration."""
+        if task_bank_name == "single_resource":
+            from modules.generation.terraform.providers.aws.compositions import (
+                SINGLE_RESOURCE_FAMILIES,
+            )
+
+            enabled_resources = self.config.get_enabled_resources("aws", "single_resource")
+            families = self._filter_families_by_resources(
+                SINGLE_RESOURCE_FAMILIES,
+                enabled_resources,
+            )
+
+            bank = AWSDynamicTaskBank(
+                min_resources=1,
+                max_resources=1,
+                families=families,
+            )
+
+            if enabled_resources is not None:
+                self._filter_bank_templates(bank, enabled_resources)
+
+            return bank
+
+        elif task_bank_name == "composite_resource":
+            from modules.generation.terraform.providers.aws.compositions import (
+                COMPOSITE_FAMILIES,
+            )
+
+            enabled_families = self.config.get_enabled_families("aws", "composite_resource")
+            families = self._filter_composite_families(
+                COMPOSITE_FAMILIES,
+                enabled_families,
+            )
+
+            min_res, max_res = self.config.get_resource_range("aws", "composite_resource")
+
+            bank = AWSDynamicTaskBank(
+                min_resources=min_res,
+                max_resources=max_res,
+                families=families,
+            )
+
+            if enabled_families is not None:
+                enabled_resources = set()
+                for family in families:
+                    enabled_resources.update(family.mandatory)
+                    enabled_resources.update(family.optional)
+                self._filter_bank_templates(bank, list(enabled_resources))
+
+            return bank
+
+        else:
+            raise ValueError(f"Unknown task bank: {task_bank_name}")
+
 
     def _filter_bank_templates(self, bank: GCPDynamicTaskBank, enabled_resources: list[str]) -> None:
         """Filter task bank templates to only include enabled resources."""

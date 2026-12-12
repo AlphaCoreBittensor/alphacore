@@ -109,6 +109,21 @@ def run_streaming(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> None:
         )
 
 
+def _detect_provider(task_json_path: Path) -> str:
+    provider = os.environ.get("ALPHACORE_TASK_PROVIDER")
+    if isinstance(provider, str) and provider.strip():
+        return provider.strip().lower()
+    try:
+        if task_json_path.exists():
+            payload = json.loads(task_json_path.read_text(encoding="utf-8"))
+            provider = payload.get("provider") if isinstance(payload, dict) else None
+            if isinstance(provider, str) and provider.strip():
+                return provider.strip().lower()
+    except Exception:
+        pass
+    return "gcp"
+
+
 def main() -> int:
     workdir = Path(os.environ.get("WORKDIR", ".")).resolve()
     results_dir = Path(os.environ.get("RESULTS_DIR", "./results")).resolve()
@@ -116,10 +131,16 @@ def main() -> int:
     skip_tf = os.environ.get("SKIP_TF", "0") == "1"
     task_json_path = Path(os.environ.get("TASK_JSON_PATH", workdir / "task.json"))
     tfstate_path = Path(os.environ.get("TFSTATE_PATH", workdir / "terraform.tfstate"))
+    provider = _detect_provider(task_json_path)
     token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
-    if not token:
-        write_error_json(results_dir, "Missing GOOGLE_OAUTH_ACCESS_TOKEN")
-        return 1
+    if provider != "aws":
+        if not token:
+            write_error_json(results_dir, "Missing GOOGLE_OAUTH_ACCESS_TOKEN")
+            return 1
+    else:
+        if not (os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY")):
+            write_error_json(results_dir, "Missing AWS credentials")
+            return 1
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"

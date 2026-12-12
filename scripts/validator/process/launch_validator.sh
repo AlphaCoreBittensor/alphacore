@@ -5,6 +5,14 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
+# Load .env file from repo root if it exists
+if [[ -f "$REPO_ROOT/.env" ]]; then
+  echo "[launch_validator] Loading environment from $REPO_ROOT/.env"
+  set -a  # automatically export all variables
+  source "$REPO_ROOT/.env"
+  set +a
+fi
+
 if [[ "$(id -u)" -eq 0 ]]; then
   echo "[launch_validator] Refusing to run as root. Run as a non-root user." >&2
   exit 1
@@ -26,8 +34,13 @@ WALLET_PATH="${BT_WALLET_PATH:-$HOME/.bittensor/wallets}"
 VENV_DIR=""
 PM2_NAMESPACE="${PM2_NAMESPACE:-}"
 
-VALIDATOR_SA=""
-GCP_CREDS_FILE=""
+VALIDATOR_SA="${ALPHACORE_VALIDATOR_SA:-}"
+GCP_CREDS_FILE="${ALPHACORE_GCP_CREDS_FILE:-}"
+
+# AWS credentials (from environment or .env file)
+AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+AWS_REGION="${AWS_DEFAULT_REGION:-us-east-1}"
 
 ENABLE_LLM="true"
 LLM_FALLBACK="false"
@@ -69,6 +82,10 @@ Options:
   --profile NAME           local|testing|production (default: inferred from --network; non-local -> testing)
   --validator-sa EMAIL     Service account email to embed in tasks (required; can infer via --gcp-creds-file)
   --gcp-creds-file PATH    Optional: used only to infer --validator-sa (not required to run)
+
+  --aws-access-key-id KEY      AWS access key ID for AWS tasks
+  --aws-secret-access-key KEY  AWS secret access key for AWS tasks
+  --aws-region REGION          AWS region (default: us-east-1)
 
   --validation-api-endpoint URL  Default: http://127.0.0.1:8888
   --disable-validation-api        Set ALPHACORE_VALIDATION_API_ENABLED=false
@@ -195,6 +212,10 @@ while [[ $# -gt 0 ]]; do
     --profile) PROFILE="$2"; shift 2 ;;
     --validator-sa) VALIDATOR_SA="$2"; shift 2 ;;
     --gcp-creds-file) GCP_CREDS_FILE="$2"; shift 2 ;;
+
+    --aws-access-key-id) AWS_ACCESS_KEY_ID="$2"; shift 2 ;;
+    --aws-secret-access-key) AWS_SECRET_ACCESS_KEY="$2"; shift 2 ;;
+    --aws-region) AWS_REGION="$2"; shift 2 ;;
 
     --validation-api-endpoint) VALIDATION_API_ENDPOINT="$2"; shift 2 ;;
     --disable-validation-api) VALIDATION_API_ENABLED="false"; shift ;;
@@ -420,6 +441,17 @@ chmod 600 "$ENV_OUT" || true
 
 if [[ -n "$OPENAI_API_KEY_ARG" ]]; then
   printf 'ALPHACORE_OPENAI_API_KEY="%s"\n' "$OPENAI_API_KEY_ARG" >>"$ENV_OUT"
+fi
+
+# Add AWS credentials if provided
+if [[ -n "$AWS_ACCESS_KEY_ID" ]]; then
+  printf 'AWS_ACCESS_KEY_ID="%s"\n' "$AWS_ACCESS_KEY_ID" >>"$ENV_OUT"
+fi
+if [[ -n "$AWS_SECRET_ACCESS_KEY" ]]; then
+  printf 'AWS_SECRET_ACCESS_KEY="%s"\n' "$AWS_SECRET_ACCESS_KEY" >>"$ENV_OUT"
+fi
+if [[ -n "$AWS_REGION" ]]; then
+  printf 'AWS_DEFAULT_REGION="%s"\n' "$AWS_REGION" >>"$ENV_OUT"
 fi
 
 LAUNCH_ARGS=(--env-file "$ENV_OUT" --process-name "$PROCESS_NAME" --venv-dir "$VENV_DIR")

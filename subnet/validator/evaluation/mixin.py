@@ -97,6 +97,7 @@ class TaskEvaluationMixin:
         # IMPORTANT: The sandbox validator expects invariants at top-level (see validate_task()).
         validation_task_json: Optional[dict] = None
         invariants_count = 0
+        params = None
         # Preferred: use the validator's remembered per-round task.json (never trust miner payload).
         try:
             remembered = None
@@ -132,6 +133,27 @@ class TaskEvaluationMixin:
                 "task_id": str(task_id),
                 "invariants": extracted_invariants if isinstance(extracted_invariants, list) else [],
             }
+
+        # Ensure provider metadata is present for validation routing.
+        try:
+            provider = None
+            if isinstance(task_payload, dict):
+                provider = task_payload.get("provider")
+            if provider is None and isinstance(params, dict):
+                provider = params.get("provider")
+            if isinstance(provider, str):
+                provider = provider.strip().lower()
+            if provider and "provider" not in validation_task_json:
+                validation_task_json["provider"] = provider
+            validator_sa = None
+            if isinstance(task_payload, dict):
+                validator_sa = task_payload.get("validator_sa")
+            if validator_sa is None and isinstance(params, dict):
+                validator_sa = params.get("validator_sa")
+            if validator_sa and "validator_sa" not in validation_task_json:
+                validation_task_json["validator_sa"] = validator_sa
+        except Exception:
+            pass
 
         # Ensure task_id is present and invariant count is tracked for debugging.
         try:

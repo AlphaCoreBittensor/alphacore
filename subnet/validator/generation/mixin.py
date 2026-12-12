@@ -44,6 +44,7 @@ class TaskGenerationMixin:
     def __init__(self, **kwargs):
         """Initialize task generation state with pre-gen pool."""
         super().__init__(**kwargs)  # Pass to next in MRO
+        self._validate_provider_configuration()
         self._current_round_id: Optional[str] = None
         self._current_round_tasks: List[ACTaskSpec] = []
         # round_id -> task_id -> canonical task.json (contains top-level invariants)
@@ -60,6 +61,48 @@ class TaskGenerationMixin:
             self._task_ledger.write(event, payload)
         except Exception:
             return
+
+    def _validate_provider_configuration(self) -> None:
+        gcp_creds = bool(
+            os.getenv("ALPHACORE_GCP_CREDS_FILE")
+            or os.getenv("GOOGLE_OAUTH_ACCESS_TOKEN")
+        )
+        aws_creds = bool(
+            os.getenv("AWS_ACCESS_KEY_ID")
+            and os.getenv("AWS_SECRET_ACCESS_KEY")
+        )
+        validator_sa = (os.getenv("ALPHACORE_VALIDATOR_SA") or "").strip()
+        aws_validator_sa = (os.getenv("ALPHACORE_AWS_VALIDATOR_SA") or "").strip()
+
+        gcp_sa_ready = bool(validator_sa) and not self._is_placeholder_validator_sa(validator_sa)
+        aws_sa_ready = bool(aws_validator_sa)
+        gcp_status = "ready" if gcp_creds and gcp_sa_ready else (
+            "missing_validator_sa" if gcp_creds else "missing_credentials"
+        )
+        aws_status = "ready" if aws_creds and aws_sa_ready else (
+            "missing_validator_sa" if aws_creds else "missing_credentials"
+        )
+        try:
+            bt.logging.info(
+                "Provider readiness: "
+                f"GCP={gcp_status} (creds={'yes' if gcp_creds else 'no'}, "
+                f"validator_sa={'set' if gcp_sa_ready else 'missing'}) "
+                f"AWS={aws_status} (creds={'yes' if aws_creds else 'no'}, "
+                f"validator_sa={'set' if aws_sa_ready else 'missing'})"
+            )
+        except Exception:
+            pass
+
+        if gcp_creds and (not validator_sa or self._is_placeholder_validator_sa(validator_sa)):
+            raise RuntimeError(
+                "GCP credentials are configured but ALPHACORE_VALIDATOR_SA is missing. "
+                "Set the validator's service account email."
+            )
+        if aws_creds and not aws_validator_sa:
+            raise RuntimeError(
+                "AWS credentials are configured but ALPHACORE_AWS_VALIDATOR_SA is missing. "
+                "Set the validator's IAM ARN to embed in AWS task prompts."
+            )
 
     def _epoch_meta(self) -> Dict[str, Any]:
         """
@@ -124,7 +167,16 @@ class TaskGenerationMixin:
                 return None
             task_obj = params.get("task")
             if isinstance(task_obj, dict):
-                return dict(task_obj)
+                payload = dict(task_obj)
+                provider = params.get("provider") or getattr(task_spec, "provider", None)
+                if isinstance(provider, str):
+                    provider = provider.strip().lower()
+                if provider and "provider" not in payload:
+                    payload["provider"] = provider
+                validator_sa = params.get("validator_sa") or getattr(task_spec, "validator_sa", None)
+                if validator_sa and "validator_sa" not in payload:
+                    payload["validator_sa"] = validator_sa
+                return payload
         except Exception:
             return None
         return None
@@ -189,8 +241,11 @@ class TaskGenerationMixin:
             # Validator service account/email used inside task specs (e.g. "grant access to ...").
             validator_sa = (os.getenv("ALPHACORE_VALIDATOR_SA") or "").strip() or None
             if validator_sa is None:
-                env_profile = (os.getenv("ALPHACORE_ENV") or "local").strip().lower()
-                if env_profile != "local":
+                has_gcp_creds = bool(
+                    os.getenv("ALPHACORE_GCP_CREDS_FILE")
+                    or os.getenv("GOOGLE_OAUTH_ACCESS_TOKEN")
+                )
+                if has_gcp_creds:
                     raise RuntimeError(
                         "ALPHACORE_VALIDATOR_SA is required (set it to the validator's service account email)."
                     )

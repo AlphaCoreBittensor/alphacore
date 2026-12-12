@@ -539,22 +539,61 @@ def sanitize_workspace_dir(workspace_dir: Path) -> None:
     shutil.rmtree(workspace_dir / ".terraform", ignore_errors=True)
 
 
+def _detect_provider_from_task_json(task_path: Path) -> Optional[str]:
+    try:
+        if not task_path.exists() or not task_path.is_file():
+            return None
+        payload = json.loads(task_path.read_text(encoding="utf-8"))
+        provider = payload.get("provider") if isinstance(payload, dict) else None
+        if isinstance(provider, str) and provider.strip():
+            return provider.strip().lower()
+    except Exception:
+        return None
+    return None
+
+
+def _detect_provider_from_includes(includes: list[Path]) -> Optional[str]:
+    for include in includes:
+        try:
+            if include.is_file():
+                provider = _detect_provider_from_task_json(include)
+                if provider:
+                    return provider
+            elif include.is_dir():
+                provider = _detect_provider_from_task_json(include / "task.json")
+                if provider:
+                    return provider
+        except Exception:
+            continue
+    return None
+
+
 def stage_workspace(
     source: Path,
     creds_path: Optional[Path],
     *,
     is_zip: bool,
+    provider: str = "gcp",
     tf_provider_debug: bool = False,
     access_token: Optional[str] = None,
 ) -> Path:
     """Prepare a workspace (zip or directory), copy the runner, and bundle auth artifacts."""
+    provider = (provider or "gcp").strip().lower()
     token = access_token or os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
+    aws_key = os.environ.get("AWS_ACCESS_KEY_ID")
+    aws_secret = os.environ.get("AWS_SECRET_ACCESS_KEY")
+    aws_region = os.environ.get("AWS_DEFAULT_REGION") or os.environ.get("AWS_REGION") or "us-east-1"
+    aws_session = os.environ.get("AWS_SESSION_TOKEN")
     # Security model: only a short-lived token enters the guest. If a creds file is supplied,
     # we use it host-side to mint a token and still only inject the token.
-    if not token and creds_path is not None:
-        token = mint_access_token_from_service_account(creds_path)
-    if not token:
-        raise SystemExit("GOOGLE_OAUTH_ACCESS_TOKEN must be set before running the sandbox.")
+    if provider != "aws":
+        if not token and creds_path is not None:
+            token = mint_access_token_from_service_account(creds_path)
+        if not token:
+            raise SystemExit("GOOGLE_OAUTH_ACCESS_TOKEN must be set before running the sandbox.")
+    else:
+        if not (aws_key and aws_secret):
+            raise SystemExit("AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set for AWS validation.")
 
     if is_zip:
         if not source.exists() or not source.is_file():
@@ -574,29 +613,44 @@ def stage_workspace(
     shutil.copy2(RUNNER_SCRIPT, runner_target)
     runner_target.chmod(0o755)
 
-    # Persist the token for the guest; init scripts will refuse to proceed if it is missing.
-    token_path = workspace_dir / "gcp-access-token"
-    token_path.write_text(token, encoding="utf-8")
-    os.chmod(token_path, 0o600)
+    # Persist the token for the guest when required (GCP tasks).
+    if token:
+        token_path = workspace_dir / "gcp-access-token"
+        token_path.write_text(token, encoding="utf-8")
+        os.chmod(token_path, 0o600)
 
     if tf_provider_debug:
         (workspace_dir / "tf-provider-debug").write_text("1", encoding="utf-8")
 
-    # Create a minimal ADC file that short-circuits metadata probing inside client libraries.
-    # This contains only the short-lived token (no refresh token, no service-account key).
-    adc_payload = {
-        "type": "authorized_user",
-        "client_id": "acore-sandbox-local",
-        "client_secret": "acore-sandbox-local",
-        "token": token,
-        "token_uri": "https://oauth2.googleapis.com/token",
-        "scopes": [
-            "https://www.googleapis.com/auth/cloud-platform",
-        ],
-    }
-    adc_path = workspace_dir / CREDS_DEST
-    adc_path.write_text(json.dumps(adc_payload), encoding="utf-8")
-    os.chmod(adc_path, 0o600)
+    if token:
+        # Create a minimal ADC file that short-circuits metadata probing inside client libraries.
+        # This contains only the short-lived token (no refresh token, no service-account key).
+        adc_payload = {
+            "type": "authorized_user",
+            "client_id": "acore-sandbox-local",
+            "client_secret": "acore-sandbox-local",
+            "token": token,
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "scopes": [
+                "https://www.googleapis.com/auth/cloud-platform",
+            ],
+        }
+        adc_path = workspace_dir / CREDS_DEST
+        adc_path.write_text(json.dumps(adc_payload), encoding="utf-8")
+        os.chmod(adc_path, 0o600)
+
+    if provider == "aws":
+        aws_lines = [
+            f"AWS_ACCESS_KEY_ID={aws_key}",
+            f"AWS_SECRET_ACCESS_KEY={aws_secret}",
+            f"AWS_DEFAULT_REGION={aws_region}",
+            "AWS_EC2_METADATA_DISABLED=true",
+        ]
+        if aws_session:
+            aws_lines.insert(2, f"AWS_SESSION_TOKEN={aws_session}")
+        aws_env_path = workspace_dir / "aws-creds.env"
+        aws_env_path.write_text("\n".join(aws_lines) + "\n", encoding="utf-8")
+        os.chmod(aws_env_path, 0o600)
 
     return workspace_dir
 
@@ -1070,6 +1124,7 @@ def main() -> int:
     if workspace_source is None:
         sys.stderr.write("Workspace is required (--workspace-dir or --workspace-zip).\n")
         return 1
+    task_provider = _detect_provider_from_includes(args.include_path) or "gcp"
 
     test_id = f"fctest-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     config = SandboxConfig(id=test_id)
@@ -1106,6 +1161,7 @@ def main() -> int:
                 workspace_source,
                 args.creds_file,
                 is_zip=workspace_is_zip,
+                provider=task_provider,
                 tf_provider_debug=args.enable_tf_provider_debug,
                 access_token=args.access_token,
             )
@@ -1129,11 +1185,12 @@ def main() -> int:
         wait_for_socket(config.api_socket)
 
         print("==> [Host] Configuring VM...")
-        if not (os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN") or args.access_token or args.creds_file):
-            raise SystemExit(
-                "GOOGLE_OAUTH_ACCESS_TOKEN must be set before running the sandbox "
-                "(or pass --access-token/--creds-file to provide one)."
-            )
+        if task_provider != "aws":
+            if not (os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN") or args.access_token or args.creds_file):
+                raise SystemExit(
+                    "GOOGLE_OAUTH_ACCESS_TOKEN must be set before running the sandbox "
+                    "(or pass --access-token/--creds-file to provide one)."
+                )
         curl_put(config.api_socket, "machine-config", f'{{"vcpu_count": {config.vcpus}, "mem_size_mib": {config.mem_mb}}}')
         boot_args = "console=ttyS0 reboot=k panic=1 pci=off init=/init-sandbox.sh root=/dev/vda ro"
 

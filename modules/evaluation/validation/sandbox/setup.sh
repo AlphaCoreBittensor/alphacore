@@ -38,6 +38,7 @@ TF_VERSION="1.14.0"
 PROVIDER_GOOGLE_VERSION="7.12.0"
 PROVIDER_GOOGLE_BETA_VERSION="7.12.0"
 PROVIDER_RANDOM_VERSION="3.7.2"
+PROVIDER_AWS_VERSION="6.27.0"
 
 FIRECRACKER_VERSION="v1.13.1"
 UBUNTU_CODENAME="jammy"   # 22.04 LTS
@@ -94,6 +95,7 @@ echo "Terraform:           ${TF_VERSION}"
 echo "google:              ${PROVIDER_GOOGLE_VERSION}"
 echo "google-beta:         ${PROVIDER_GOOGLE_BETA_VERSION}"
 echo "random:              ${PROVIDER_RANDOM_VERSION}"
+echo "aws:                 ${PROVIDER_AWS_VERSION}"
 echo "Firecracker:         ${FIRECRACKER_VERSION}"
 echo "Ubuntu rootfs:       ${UBUNTU_CODENAME}, ${ROOTFS_SIZE_MB}MB"
 echo "Ubuntu mirror:       ${UBUNTU_MIRROR}"
@@ -369,6 +371,10 @@ terraform {
       source  = "hashicorp/random"
       version = "= ${PROVIDER_RANDOM_VERSION}"
     }
+    aws = {
+      source  = "hashicorp/aws"
+      version = "= ${PROVIDER_AWS_VERSION}"
+    }
   }
 }
 
@@ -383,6 +389,10 @@ provider "google-beta" {
 }
 
 provider "random" {}
+
+provider "aws" {
+  region = "us-east-1"
+}
 EOF
 
 cat > main.tf <<'EOF'
@@ -433,6 +443,7 @@ provider_installation {
       "hashicorp/google",
       "hashicorp/google-beta",
       "hashicorp/random",
+      "hashicorp/aws",
     ]
   }
 
